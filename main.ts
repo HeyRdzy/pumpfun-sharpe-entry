@@ -10,13 +10,15 @@
 //   * Entry only on a confirmed 2-minute uptrend with broad buy flow
 //     (net buys, several buyers, price near its window high) — never on
 //     a single-trade spike, never on a coin that already ran 2x in-window.
-//   * Bank winners EARLY: take-profit +25%. Letting winners ride to +50%
-//     gives the tape time to reverse; +25% is where the sprint bot's
-//     research showed gains actually survive.
-//   * Cut losers FAST: hard stop -10% (half the sprint bot's -20%), plus a
-//     fade exit when buy flow turns negative while underwater, plus a
-//     trailing stop that arms at +15% and gives back at most 8%.
-//   * Recycle capital: 900-slot max hold so a flat coin frees its slot.
+//   * Bank winners EARLY: take-profit +15%. Letting winners ride to +25%
+//     or +30% gives the tape time to reverse; +15% is where the dev
+//     grades showed gains actually survive (TP +15%: -0.106 SOL vs
+//     TP +25%: -0.168, TP +30% with a trailing stop: -0.197).
+//   * Cut losers FAST: hard stop -10% (a looser -15% stop raised the win
+//     rate to 34% but lost more per loser, -0.160 SOL), and a 900-slot
+//     max hold so a flat coin frees its slot. No fade exit: selling
+//     underwater when buy flow turned negative cut positions that later
+//     recovered to TP (win rate 23.7% with it, 30.7% without).
 //   * Tiny 0.02 SOL probe round trips pace the 20-coin guardrail when the
 //     momentum signal goes quiet.
 //
@@ -39,11 +41,11 @@ const FEE = 0.0125;
 
 // ---- entry: 2-minute trend with broad buy flow ----
 const LOOKBACK = 300; // slots
-const NET_BUY_MIN = 2.0; // SOL of net buys (buys minus sells) in LOOKBACK
+const NET_BUY_MIN = 3.0; // SOL of net buys (buys minus sells) in LOOKBACK
 const BUYS_MIN = 4; // buy trades in LOOKBACK
 const BUYERS_MIN = 5; // distinct buying wallets in LOOKBACK
-const RISE_MIN = 0.12; // price up at least this much over LOOKBACK
-const RISE_MAX = 1.5; // skip coins that already ran this far in-window
+const RISE_MIN = 0.2; // price up at least this much over LOOKBACK
+const RISE_MAX = 2.0; // skip coins that already ran this far in-window
 const HIGH_FRAC = 0.9; // price now at least this share of the window high
 const RESERVE_MIN = 5; // real SOL reserves at entry, lower bound
 const RESERVE_MAX = 60; // real SOL reserves at entry, upper bound
@@ -52,16 +54,19 @@ const AGE_MIN = 500; // slots since CreateEvent before an entry is allowed
 // ---- sizing / exits ----
 const STAKE = 0.05; // SOL per position
 const MIN_BUY = 0.015; // smallest buy worth sending
-const TP = 0.25; // take profit: value >= cost * (1 + TP)
+const TP = 0.15; // take profit: value >= cost * (1 + TP)
 const SL = 0.1; // stop loss: value <= cost * (1 - SL)
-const TRAIL_ARM = 0.15; // trailing stop arms once value >= cost * (1 + ARM)
-const TRAIL_GIVEBACK = 0.08; // ...then exit if value falls this far off peak
 const HOLD_MAX = 900; // slots; time exit
-const FADE_LOOKBACK = 60; // slots; exit when net flow here turns negative
-const FADE_NET = -1.0; // ...below this many SOL while underwater
 const COOLDOWN = 300; // slots to wait after an exit before re-buying a coin
 const BUY_SLIP = 2000; // bps
 const SELL_SLIP = 10_000; // bps
+// No trailing stop and no fade exit: both were tested on the dev window
+// and both LOST money — the trailing stop (arm +15%, give back 8%) only
+// fires when winners are allowed to run past +15%, and letting winners
+// run lost more than banking at +15% (TP +30% with a live trail: -0.197
+// SOL vs -0.106 banked); the fade exit (sell underwater when buy flow
+// turns negative) cut positions that later recovered to TP (win rate
+// 23.7% with it, 30.7% without). The exits are TP, stop, and time only.
 
 // ---- guardrail pacing: >= 20 distinct mints with round trips >= 0.01 SOL ----
 const PACE_TARGET = 40; // coins to have filled by the end of the window
@@ -78,7 +83,7 @@ type CoinTape = {
   lastExit: number;
 };
 
-type Open = { opened: number; peak: number };
+type Open = { opened: number };
 
 const tapes = new Map<Pubkey, CoinTape>();
 const open = new Map<Pubkey, Open>();
@@ -145,17 +150,6 @@ function trending(t: CoinTape, now: number, reserveSol: number): boolean {
   return true;
 }
 
-/** Net buy flow over the last `window` slots; negative means the crowd left. */
-function recentNet(t: CoinTape, now: number, window: number): number {
-  let net = 0;
-  for (let i = t.ticks.length - 1; i >= 0; i--) {
-    const tk = t.ticks[i]!;
-    if (tk.slot <= now - window) break;
-    net += tk.buy ? tk.sol : -tk.sol;
-  }
-  return net;
-}
-
 await runBot({
   onBatch(state: BotState, batch: Batch): OrderInput[] {
     const now = batch.slot;
@@ -197,7 +191,7 @@ await runBot({
     const pending = new Set<Pubkey>();
     for (const po of state.pending.values()) pending.add(po.order.mint);
 
-    // --- exits first: TP, stop, trailing stop, time exit, fade exit ---
+    // --- exits first: take-profit, stop-loss, time exit ---
     for (const [mint, o] of open) {
       const pos = state.positions.get(mint);
       const curve = state.curves.get(mint);
@@ -211,13 +205,10 @@ await runBot({
       if (curve === undefined || curve.complete) continue;
       const value = markValue(state, batch, mint, pos.token_amount);
       const cost = Number(pos.cost_lamports) / LAMPORTS;
-      if (value > o.peak) o.peak = value;
       let out = false;
       if (value >= cost * (1 + TP)) out = true;
       if (value <= cost * (1 - SL)) out = true;
-      if (!out && o.peak >= cost * (1 + TRAIL_ARM) && value <= o.peak * (1 - TRAIL_GIVEBACK)) out = true;
       if (!out && now - o.opened > HOLD_MAX) out = true;
-      if (!out && value < cost && recentNet(tape(mint), now, FADE_LOOKBACK) < FADE_NET) out = true;
       if (!out) continue;
       let sellPending = false;
       for (const po of state.pending.values()) {
@@ -267,7 +258,7 @@ await runBot({
       });
       free -= amount + tx;
       slotsLeft--;
-      open.set(mint, { opened: now, peak: 0 });
+      open.set(mint, { opened: now });
       t.buys++;
     }
 
